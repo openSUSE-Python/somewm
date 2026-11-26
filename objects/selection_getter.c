@@ -343,21 +343,24 @@ selection_getter_allocator(lua_State *L)
     return getter;
 }
 
-/** GC handler for selection_getter objects.
+/** Collector for selection_getter objects.
+ *
+ * This must be the class collector, not a "__gc" meta entry:
+ * luaA_class_setup() always installs luaA_class_gc as __gc, which only
+ * calls the collector. An in-flight getter is pinned by its ref, so it
+ * is only collected once its tracking table is unreachable, by
+ * lua_close() at exit; its fd source must not outlive the userdata.
+ * The ref is dropped rather than unref'd: the table it points into is
+ * being collected with it.
  */
-static int
-luaA_selection_getter_gc(lua_State *L)
+static void
+selection_getter_wipe(selection_getter_t *getter)
 {
-    selection_getter_t *getter = luaL_checkudata(L, 1, "selection_getter");
-
+    getter->ref = LUA_NOREF;
     selection_getter_cleanup(getter);
 
-    if (getter->target) {
-        free(getter->target);
-        getter->target = NULL;
-    }
-
-    return 0;
+    free(getter->target);
+    getter->target = NULL;
 }
 
 /** Cancel every in-flight getter at hot-reload.
@@ -401,7 +404,6 @@ selection_getter_class_setup(lua_State *L)
     {
         LUA_OBJECT_META(selection_getter)
         LUA_CLASS_META
-        { "__gc", luaA_selection_getter_gc },
         { NULL, NULL }
     };
 
@@ -413,7 +415,7 @@ selection_getter_class_setup(lua_State *L)
     luaA_class_setup(L, &selection_getter_class, "selection_getter",
                      NULL,
                      (lua_class_allocator_t) selection_getter_allocator,
-                     NULL,
+                     (lua_class_collector_t) selection_getter_wipe,
                      NULL,
                      luaA_class_index_miss_property, luaA_class_newindex_miss_property,
                      selection_getter_methods,

@@ -426,18 +426,28 @@ selection_acquire_allocator(lua_State *L)
     return acquire;
 }
 
-/** GC handler for selection_acquire objects.
+/** Collector for selection_acquire objects.
+ *
+ * This must be the class collector, not a "__gc" meta entry:
+ * luaA_class_setup() always installs luaA_class_gc as __gc, which only
+ * calls the collector. An active acquire is pinned by its ref, so it is
+ * only collected by lua_close() at exit, while the seat still holds its
+ * source. Unlink the destroy listener and the source's back-pointer, so
+ * neither the seat's later teardown nor a late paste request touches the
+ * freed userdata. The source itself is freed by wlroots.
  */
-static int
-luaA_selection_acquire_gc(lua_State *L)
+static void
+selection_acquire_wipe(selection_acquire_t *acquire)
 {
-    selection_acquire_t *acquire = luaL_checkudata(L, 1, "selection_acquire");
-
     selection_acquire_disconnect(acquire);
-
-    /* Note: sources are freed by wlr_data_source_destroy when selection changes */
-
-    return 0;
+    if (acquire->source)
+        acquire->source->acquire = NULL;
+    if (acquire->primary_source)
+        acquire->primary_source->acquire = NULL;
+    acquire->source = NULL;
+    acquire->primary_source = NULL;
+    acquire->active = false;
+    acquire->ref = LUA_NOREF;
 }
 
 /** Release every acquire at hot-reload.
@@ -488,7 +498,6 @@ selection_acquire_class_setup(lua_State *L)
     {
         LUA_OBJECT_META(selection_acquire)
         LUA_CLASS_META
-        { "__gc", luaA_selection_acquire_gc },
         { "release", luaA_selection_acquire_release },
         { NULL, NULL }
     };
@@ -501,7 +510,7 @@ selection_acquire_class_setup(lua_State *L)
     luaA_class_setup(L, &selection_acquire_class, "selection_acquire",
                      NULL,
                      (lua_class_allocator_t) selection_acquire_allocator,
-                     NULL,
+                     (lua_class_collector_t) selection_acquire_wipe,
                      NULL,
                      luaA_class_index_miss_property, luaA_class_newindex_miss_property,
                      selection_acquire_methods,

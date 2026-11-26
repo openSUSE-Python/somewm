@@ -153,24 +153,23 @@ selection_transfer_allocator(lua_State *L)
     return transfer;
 }
 
-/** GC handler for selection_transfer objects.
+/** Collector for selection_transfer objects.
+ *
+ * This must be the class collector, not a "__gc" meta entry:
+ * luaA_class_setup() always installs luaA_class_gc as __gc, which only
+ * calls the collector. Closing the fd here is what ends a paste whose
+ * "request" handler never called transfer:send().
  */
-static int
-luaA_selection_transfer_gc(lua_State *L)
+static void
+selection_transfer_wipe(selection_transfer_t *transfer)
 {
-    selection_transfer_t *transfer = luaL_checkudata(L, 1, "selection_transfer");
-
     if (transfer->fd >= 0) {
         close(transfer->fd);
         transfer->fd = -1;
     }
 
-    if (transfer->mime_type) {
-        free(transfer->mime_type);
-        transfer->mime_type = NULL;
-    }
-
-    return 0;
+    free(transfer->mime_type);
+    transfer->mime_type = NULL;
 }
 
 /** Create a new transfer object (called internally by selection_acquire).
@@ -201,7 +200,6 @@ selection_transfer_class_setup(lua_State *L)
     {
         LUA_OBJECT_META(selection_transfer)
         LUA_CLASS_META
-        { "__gc", luaA_selection_transfer_gc },
         { "send", luaA_selection_transfer_send },
         { NULL, NULL }
     };
@@ -209,7 +207,7 @@ selection_transfer_class_setup(lua_State *L)
     luaA_class_setup(L, &selection_transfer_class, "selection_transfer",
                      NULL,
                      (lua_class_allocator_t) selection_transfer_allocator,
-                     NULL,
+                     (lua_class_collector_t) selection_transfer_wipe,
                      NULL,
                      luaA_class_index_miss_property, luaA_class_newindex_miss_property,
                      selection_transfer_methods,

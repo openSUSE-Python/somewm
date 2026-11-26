@@ -236,22 +236,22 @@ selection_watcher_allocator(lua_State *L)
     return watcher;
 }
 
-/** GC handler for selection_watcher objects.
+/** Collector for selection_watcher objects.
+ *
+ * This must be the class collector, not a "__gc" meta entry:
+ * luaA_class_setup() always installs luaA_class_gc as __gc, which only
+ * calls the collector. An active watcher is pinned by its ref, so it is
+ * only collected by lua_close() at exit, and its listeners must be off
+ * the seat before wlr_seat_destroy() asserts on them.
  */
-static int
-luaA_selection_watcher_gc(lua_State *L)
+static void
+selection_watcher_wipe(selection_watcher_t *watcher)
 {
-    selection_watcher_t *watcher = luaL_checkudata(L, 1, "selection_watcher");
-
     selection_watcher_disconnect(watcher);
+    watcher->active_ref = LUA_NOREF;
 
-    /* Free the selection name */
-    if (watcher->selection_name) {
-        free(watcher->selection_name);
-        watcher->selection_name = NULL;
-    }
-
-    return 0;
+    free(watcher->selection_name);
+    watcher->selection_name = NULL;
 }
 
 /** Detach every active watcher at hot-reload.
@@ -295,7 +295,6 @@ selection_watcher_class_setup(lua_State *L)
     {
         LUA_OBJECT_META(selection_watcher)
         LUA_CLASS_META
-        { "__gc", luaA_selection_watcher_gc },
         { NULL, NULL }
     };
 
@@ -307,7 +306,7 @@ selection_watcher_class_setup(lua_State *L)
     luaA_class_setup(L, &selection_watcher_class, "selection_watcher",
                      NULL,
                      (lua_class_allocator_t) selection_watcher_allocator,
-                     NULL,
+                     (lua_class_collector_t) selection_watcher_wipe,
                      NULL,
                      luaA_class_index_miss_property, luaA_class_newindex_miss_property,
                      selection_watcher_methods,
