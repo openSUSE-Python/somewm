@@ -82,6 +82,15 @@ struct selection_acquire_t
 static lua_class_t selection_acquire_class;
 LUA_OBJECT_FUNCS(selection_acquire_class, selection_acquire_t, selection_acquire)
 
+/** Push an active acquire from its tracking table.
+ * \return true with the acquire pushed, false with nothing pushed.
+ */
+static bool
+selection_acquire_push(lua_State *L, selection_acquire_t *acquire)
+{
+    return luaA_object_push_tracked(L, REGISTRY_ACQUIRE_TABLE_INDEX, acquire->ref);
+}
+
 /* Data source implementation */
 static void
 lua_data_source_send(struct wlr_data_source *wlr_source, const char *mime_type, int fd)
@@ -98,7 +107,10 @@ lua_data_source_send(struct wlr_data_source *wlr_source, const char *mime_type, 
     L = globalconf_get_lua_State();
 
     /* Push the acquire object */
-    luaA_object_push(L, acquire);
+    if (!selection_acquire_push(L, acquire)) {
+        close(fd);
+        return;
+    }
 
     /* Create transfer object */
     selection_transfer_create(L, mime_type, fd);
@@ -141,7 +153,10 @@ lua_primary_source_send(struct wlr_primary_selection_source *wlr_source,
     L = globalconf_get_lua_State();
 
     /* Push the acquire object */
-    luaA_object_push(L, acquire);
+    if (!selection_acquire_push(L, acquire)) {
+        close(fd);
+        return;
+    }
 
     /* Create transfer object */
     selection_transfer_create(L, mime_type, fd);
@@ -212,9 +227,10 @@ handle_source_destroy(struct wl_listener *listener, void *data)
     acquire->primary_source = NULL;
 
     /* Emit "release" signal */
-    luaA_object_push(L, acquire);
-    luaA_object_emit_signal(L, -1, "release", 0);
-    lua_pop(L, 1);
+    if (selection_acquire_push(L, acquire)) {
+        luaA_object_emit_signal(L, -1, "release", 0);
+        lua_pop(L, 1);
+    }
 
     selection_acquire_disconnect(acquire);
 

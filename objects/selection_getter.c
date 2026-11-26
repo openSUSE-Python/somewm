@@ -70,6 +70,15 @@ typedef struct selection_getter_t
 static lua_class_t selection_getter_class;
 LUA_OBJECT_FUNCS(selection_getter_class, selection_getter_t, selection_getter)
 
+/** Push an in-flight getter from its tracking table.
+ * \return true with the getter pushed, false with nothing pushed.
+ */
+static bool
+selection_getter_push(lua_State *L, selection_getter_t *getter)
+{
+    return luaA_object_push_tracked(L, REGISTRY_GETTER_TABLE_INDEX, getter->ref);
+}
+
 /** Check if a MIME type is available in the data source.
  * \param source The data source to check.
  * \param mime_type The MIME type to look for.
@@ -189,18 +198,18 @@ selection_getter_read_handler(int fd, uint32_t mask, void *data)
 
 emit_data:
     /* Push the getter object */
-    luaA_object_push(L, getter);
+    if (selection_getter_push(L, getter)) {
+        /* Emit "data" signal with content */
+        if (getter->data && getter->data_len > 0) {
+            lua_pushlstring(L, getter->data, getter->data_len);
+            luaA_object_emit_signal(L, -2, "data", 1);
+        }
 
-    /* Emit "data" signal with content */
-    if (getter->data && getter->data_len > 0) {
-        lua_pushlstring(L, getter->data, getter->data_len);
-        luaA_object_emit_signal(L, -2, "data", 1);
+        /* Emit "data_end" signal */
+        luaA_object_emit_signal(L, -1, "data_end", 0);
+
+        lua_pop(L, 1);
     }
-
-    /* Emit "data_end" signal */
-    luaA_object_emit_signal(L, -1, "data_end", 0);
-
-    lua_pop(L, 1);
 
     /* Cleanup */
     selection_getter_cleanup(getter);

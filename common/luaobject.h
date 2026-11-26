@@ -151,6 +151,31 @@ luaA_object_push(lua_State *L, const void *pointer)
     return 1;
 }
 
+/** Push an object kept alive by a luaL_ref() into a tracking table.
+ * Objects referenced only into their own registry table, never into the
+ * object registry, cannot be found by luaA_object_push().
+ * \param L The Lua VM state.
+ * \param table The registry key of the tracking table.
+ * \param ref The reference returned by luaL_ref(), or LUA_NOREF.
+ * \return true with the object pushed, false with nothing pushed.
+ */
+static inline bool
+luaA_object_push_tracked(lua_State *L, const char *table, int ref)
+{
+    if (ref == LUA_NOREF)
+        return false;
+
+    lua_pushstring(L, table);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    lua_rawgeti(L, -1, ref);
+    lua_remove(L, -2);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        return false;
+    }
+    return true;
+}
+
 void signal_object_emit(lua_State *, signal_array_t *, const char *, int);
 
 void luaA_object_connect_signal_from_stack(lua_State *, int, const char *, int);

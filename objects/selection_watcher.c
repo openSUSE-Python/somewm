@@ -59,6 +59,15 @@ typedef struct selection_watcher_t
 static lua_class_t selection_watcher_class;
 LUA_OBJECT_FUNCS(selection_watcher_class, selection_watcher_t, selection_watcher)
 
+/** Push an active watcher from its tracking table.
+ * \return true with the watcher pushed, false with nothing pushed.
+ */
+static bool
+selection_watcher_push(lua_State *L, selection_watcher_t *watcher)
+{
+    return luaA_object_push_tracked(L, REGISTRY_WATCHER_TABLE_INDEX, watcher->active_ref);
+}
+
 /** Handle selection change event from seat.
  * \param listener The wl_listener
  * \param data The seat (unused, we use globalconf)
@@ -70,11 +79,8 @@ handle_set_selection(struct wl_listener *listener, void *data)
     lua_State *L = globalconf_get_lua_State();
 
     /* Only emit if this watcher is active */
-    if (watcher->active_ref == LUA_NOREF)
+    if (!selection_watcher_push(L, watcher))
         return;
-
-    /* Push the watcher object */
-    luaA_object_push(L, watcher);
 
     /* Push whether selection has data (source != NULL) */
     lua_pushboolean(L, seat->selection_source != NULL);
@@ -96,11 +102,8 @@ handle_set_primary_selection(struct wl_listener *listener, void *data)
     lua_State *L = globalconf_get_lua_State();
 
     /* Only emit if this watcher is active */
-    if (watcher->active_ref == LUA_NOREF)
+    if (!selection_watcher_push(L, watcher))
         return;
-
-    /* Push the watcher object */
-    luaA_object_push(L, watcher);
 
     /* Push whether selection has data (source != NULL) */
     lua_pushboolean(L, seat->primary_selection_source != NULL);
