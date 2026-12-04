@@ -452,9 +452,11 @@ xwayland_setup(void)
 void
 xwayland_cleanup(void)
 {
-	wl_list_remove(&new_xwayland_surface.link);
-	wl_list_remove(&xwayland_ready_listener.link);
+	/* xwayland_setup() only links the listeners once the server is
+	 * created; without it their links are still zeroed. */
 	if (xwayland) {
+		wl_list_remove(&new_xwayland_surface.link);
+		wl_list_remove(&xwayland_ready_listener.link);
 		wlr_xwayland_destroy(xwayland);
 		xwayland = NULL;
 	}
