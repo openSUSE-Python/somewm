@@ -253,7 +253,11 @@ run_test() {
         kill -KILL -- -"$SOMEWM_PID" 2>/dev/null || true
     fi
 
-    wait $SOMEWM_PID 2>/dev/null || true
+    # The success line is written before cleanup() runs, so a compositor
+    # that aborts or hangs on its way out still printed it. Only its exit
+    # status shows the teardown went through.
+    local somewm_status=0
+    wait $SOMEWM_PID 2>/dev/null || somewm_status=$?
     kill -KILL -- -"$SOMEWM_PID" 2>/dev/null || true
 
     # Kill orphaned test client processes (terminals running "sleep infinity")
@@ -280,6 +284,11 @@ run_test() {
     TEST_DURATION=$(echo "$end_time - $start_time" | bc)
 
     log_skipped && return 2
+
+    if [ $somewm_status -ne 0 ]; then
+        echo "=== Compositor exited with status $somewm_status ===" >> "$LOG"
+        return 1
+    fi
 
     # Check for success
     if grep -q "Test finished successfully\." "$LOG"; then
