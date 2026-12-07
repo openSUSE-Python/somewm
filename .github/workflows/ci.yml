@@ -32,8 +32,10 @@ jobs:
       - name: Tag
         id: tag
         run: |
-          echo "prefix=ghcr.io/${{ github.repository }}-ci:${{ hashFiles('.github/ci.Dockerfile') }}" >> "$GITHUB_OUTPUT"
-          echo "compat=ghcr.io/${{ github.repository }}-ci:${{ hashFiles('.github/lua-compat.Dockerfile') }}-compat" >> "$GITHUB_OUTPUT"
+          # Image references must be lowercase; forks may have mixed-case owners.
+          repo="${GITHUB_REPOSITORY,,}"
+          echo "prefix=ghcr.io/${repo}-ci:${{ hashFiles('.github/ci.Dockerfile') }}" >> "$GITHUB_OUTPUT"
+          echo "compat=ghcr.io/${repo}-ci:${{ hashFiles('.github/lua-compat.Dockerfile') }}-compat" >> "$GITHUB_OUTPUT"
 
       - name: Build and push missing images
         run: |
