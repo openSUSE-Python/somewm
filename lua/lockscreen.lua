@@ -431,6 +431,17 @@ function lockscreen.init(opts)
         -- Show all lock surfaces
         set_visibility_all_surfaces(true)
 
+        -- The lockscreen must own the keyboard. awful.keygrabber refuses
+        -- to start while another instance runs, so stop it first, or
+        -- the password could not be typed.
+        local other = awful.keygrabber.current_instance
+        if other then
+            pcall(other.stop, other)
+            if awful.keygrabber.current_instance == other then
+                awful.keygrabber.current_instance = nil
+            end
+        end
+
         grabber = awful.keygrabber({
             autostart = true,
             stop_key = nil,
