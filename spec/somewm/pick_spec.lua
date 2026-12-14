@@ -289,6 +289,50 @@ describe("somewm.pick", function()
         assert.equals("q", custom_query)
     end)
 
+    it("offers a custom query first unless it is exactly an item", function()
+        local selected, selected_query
+        pick.show({
+            items = { "testing", "test", "other" },
+            query = "tes",
+            custom = true,
+            on_select = function(item, query)
+                selected, selected_query = item, query
+            end,
+        })
+        assert.equals("tes,testing,test", shown_rows())
+        assert.equals("2/3", counter_text())
+        press("Return")
+        assert.is_false(pick.is_open())
+        assert.equals("tes", selected)
+        assert.equals("tes", selected_query)
+
+        local function pick_exact()
+            pick.show({
+                items = { "testing", "test" },
+                query = "test",
+                custom = true,
+                on_select = function(item)
+                    selected = item
+                end,
+            })
+        end
+        -- Exact match is put first without duplicating it, so Return picks it.
+        pick_exact()
+        assert.equals("test,testing", shown_rows())
+        press("Return")
+        assert.equals("test", selected)
+
+        pick_exact()
+        for _ = 1, 4 do
+            press("BackSpace")
+        end
+        -- An empty query adds no custom entry.
+        assert.equals("testing,test", shown_rows())
+        press("Down")
+        press("Return")
+        assert.equals("test", selected)
+    end)
+
     it("pages with XKB Prior and Next and never selects hidden items", function()
         local selected, custom_query
         local function on_select(i)
@@ -418,6 +462,33 @@ describe("somewm.pick", function()
         screen_signals.removed(focused_screen)
         assert.is_false(pick.is_open())
         assert.equals(2, cancelled)
+    end)
+
+    it("calls on_change and ignores stale or post-close updates", function()
+        local changes, setters = {}, {}
+        pick.show({
+            items = { "history" },
+            filter = false,
+            on_change = function(query, set_items)
+                table.insert(changes, query)
+                setters[query] = set_items
+            end,
+        })
+        assert.same({ "" }, changes)
+        press("1")
+        press("+")
+        assert.equals("1+", changes[3])
+        assert.equals("history", shown_rows())
+        setters["1+"]({ "= 1", "history" })
+        assert.equals("= 1,history", shown_rows())
+        -- A late result for an earlier query must not overwrite the current one.
+        setters[""]({ "old" })
+        assert.equals("= 1,history", shown_rows())
+        press("BackSpace")
+        assert.equals("1", changes[4])
+        pick.close()
+        setters["1"]({ "stale" })
+        assert.is_false(pick.is_open())
     end)
 
     it("takes the keyboard focus from the client and gives it back", function()

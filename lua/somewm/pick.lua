@@ -12,7 +12,10 @@
 --        on_select_query = function(query) ... end,                  -- optional
 --        on_cancel = function() ... end,                             -- optional
 --        query = "initial text",                                     -- optional
+--        custom = true,                                              -- optional
 --        max_results = 15,                                           -- optional (default 15)
+--        filter = false,                                             -- optional
+--        on_change = function(query, set_items) ... end,             -- optional
 --        width = 600,                                                -- optional
 --        screen = awful.screen.focused(),                            -- optional
 --    })
@@ -25,6 +28,17 @@
 -- matches, Return calls `on_select_query(query)` if given, otherwise it
 -- does nothing. `on_cancel` is called when the picker is dismissed
 -- without a selection.
+--
+-- With `custom`, a non-empty query which is not exactly one of the
+-- labels is offered as the first entry, so Return accepts the typed
+-- text even when it is a prefix of another item; `on_select` then gets
+-- the query string as the item.
+--
+-- With `filter = false`, the items are always shown as they are. The
+-- `on_change` callback is called when the picker opens and after every
+-- edit of the query; `set_items(items)` replaces the items, keeping the
+-- query, as long as this picker is open. Together they make a live
+-- view of something computed from the query (a calculator, a search).
 --
 -- Keys: type to filter (all space-separated words must match, case
 -- insensitively), Up/Down, Tab/Shift+Tab or C-p/C-n (C-k/C-j) to move,
@@ -179,6 +193,7 @@ function pick.close()
     end
     local inst = active
     active = nil
+    inst.closed = true
     if inst.grabber then
         inst.grabber:stop()
         inst.grabber = nil
@@ -255,11 +270,15 @@ function pick.show(args)
     local room = area.height - 2 * border - 2 * padding - row_h - line
     max_results = math.min(max_results, math.max(0, math.floor(room / (row_h + row_spacing))))
 
-    local entries = {}
-    for i, item in ipairs(args.items or {}) do
-        local label = tostring(formatter(item))
-        entries[i] = { item = item, label = label, lower = casefold(label) }
+    local entries
+    local function set_entries(items)
+        entries = {}
+        for i, item in ipairs(items or {}) do
+            local label = tostring(formatter(item))
+            entries[i] = { item = item, label = label, lower = casefold(label) }
+        end
     end
+    set_entries(args.items)
 
     local inst = {
         query = args.query or "",
@@ -329,7 +348,8 @@ function pick.show(args)
 
         local shown = inst.query
         local pfx = args.prompt or "> "
-        local count_text = max_results == 0 and "" or string.format("%d/%d", n, #entries)
+        local real = (inst.matches[1] and inst.matches[1].custom) and n - 1 or n
+        local count_text = max_results == 0 and "" or string.format("%d/%d", real, #entries)
         counter.text = count_text
         local prompt_max = math.max(fh, inner - measure_width(count_text) - dpi(8, s))
         local full = pfx .. shown .. "▏"
@@ -379,11 +399,75 @@ function pick.show(args)
         end
     end
 
+    -- The query as an entry of its own, when `custom` is set and no
+    -- label matches it exactly; if an exact match exists, put it first
+    -- so Return still picks the typed text.
+    local function with_custom(matches)
+        local q = args.custom and inst.query:gsub("^%s+", ""):gsub("%s+$", "") or ""
+        if q == "" then
+            return matches
+        end
+        for i, e in ipairs(matches) do
+            if e.label == q then
+                if i == 1 then
+                    return matches
+                end
+                local out = { e }
+                for j, m in ipairs(matches) do
+                    if j ~= i then
+                        out[#out + 1] = m
+                    end
+                end
+                return out
+            end
+        end
+        for _, e in ipairs(entries) do
+            if e.label == q then
+                return matches
+            end
+        end
+        local out = { { item = q, label = q, lower = casefold(q), custom = true } }
+        for _, e in ipairs(matches) do
+            out[#out + 1] = e
+        end
+        return out
+    end
+
     local function refilter()
-        inst.matches = max_results == 0 and {} or filter(entries, inst.query)
+        if max_results == 0 then
+            inst.matches = {}
+        else
+            local matches = entries
+            if args.filter ~= false then
+                matches = filter(entries, inst.query)
+            end
+            inst.matches = with_custom(matches)
+        end
         inst.selected = 1
         inst.offset = 0
         render()
+    end
+
+    local change_gen = 0
+    local function notify_change()
+        if not args.on_change then
+            return
+        end
+        change_gen = change_gen + 1
+        local gen = change_gen
+        gears.protected_call(args.on_change, inst.query, function(items)
+            if inst.closed or gen ~= change_gen then
+                return
+            end
+            set_entries(items)
+            refilter()
+        end)
+    end
+
+    -- The query has changed: show the matches and tell the owner.
+    local function changed()
+        refilter()
+        notify_change()
     end
 
     local function move(delta)
@@ -520,10 +604,10 @@ function pick.show(args)
                     inst.accept()
                 elseif key == "w" or key == "BackSpace" then
                     inst.query = drop_last_word(inst.query)
-                    refilter()
+                    changed()
                 elseif key == "u" then
                     inst.query = ""
-                    refilter()
+                    changed()
                 end
                 return
             end
@@ -552,15 +636,15 @@ function pick.show(args)
                 render()
             elseif key == "BackSpace" then
                 inst.query = drop_last_char(inst.query)
-                refilter()
+                changed()
             elseif #key >= 1 and key:byte(1) >= 0x20 and key:byte(1) ~= 0x7f and utf8_len(key) == 1 then
                 -- Single printable character (possibly multi-byte UTF-8);
                 -- named keys like "Shift_R" or "F5" are longer and ignored.
                 inst.query = inst.query .. key
-                refilter()
+                changed()
             elseif key == "space" then
                 inst.query = inst.query .. " "
-                refilter()
+                changed()
             end
         end,
     })
@@ -586,6 +670,7 @@ function pick.show(args)
         client.focus = nil
     end
 
+    notify_change()
     return true
 end
 
