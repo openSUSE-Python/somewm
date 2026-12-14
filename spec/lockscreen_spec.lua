@@ -181,17 +181,18 @@ describe("lockscreen module", function()
             __call = function(_, args) return make_fake_wibox(args) end,
         })
 
-        -- Mock awful.keygrabber
+        -- Mock awful.keygrabber (refuses to start while current_instance is set)
+        local keygrabber_mock
+        keygrabber_mock = setmetatable({}, {
+            __call = function(_, args)
+                if keygrabber_mock.current_instance then return { stop = function() end } end
+                keygrabber_callback = args.keypressed_callback
+                return { stop = function() keygrabber_callback = nil end }
+            end,
+        })
         package.loaded["awful"] = {
             screen = { focused = function() return _G.screen.primary end },
-            keygrabber = setmetatable({}, {
-                __call = function(_, args)
-                    keygrabber_callback = args.keypressed_callback
-                    return {
-                        stop = function() keygrabber_callback = nil end,
-                    }
-                end,
-            }),
+            keygrabber = keygrabber_mock,
         }
 
         -- Mock gears.timer: start_new runs at once, constructed timers run
@@ -241,6 +242,7 @@ describe("lockscreen module", function()
         auth.delay, auth.message = 0, nil
         auth.fail_delay, auth.fail_message = 0, nil
         keygrabber_callback = nil
+        package.loaded["awful"].keygrabber.current_instance = nil
         _G.awesome.locked = false
         _G.awesome.authenticated = false
         _G.awesome.lock_surface = nil
@@ -348,6 +350,33 @@ describe("lockscreen module", function()
             keygrabber_callback(nil, {}, "Shift_L", nil)
             keygrabber_callback(nil, {}, "Control_L", nil)
             assert.truthy(true)
+        end)
+    end)
+
+    describe("keyboard grab", function()
+        it("stops another running keygrabber before taking the keyboard", function()
+            local keygrabber = package.loaded["awful"].keygrabber
+            local other = {}
+            function other:stop()
+                self.stopped = true
+                keygrabber.current_instance = nil
+            end
+            lockscreen = fresh_lockscreen()
+            lockscreen.init()
+            keygrabber.current_instance = other
+            _G.awesome.lock()
+            assert.is_true(other.stopped)
+            assert.truthy(keygrabber_callback)
+        end)
+
+        it("still takes the keyboard when stopping the other grabber throws", function()
+            local keygrabber = package.loaded["awful"].keygrabber
+            lockscreen = fresh_lockscreen()
+            lockscreen.init()
+            keygrabber.current_instance = { stop = function() error("broken stop_callback") end }
+            _G.awesome.lock()
+            assert.is_nil(keygrabber.current_instance)
+            assert.truthy(keygrabber_callback)
         end)
     end)
 
