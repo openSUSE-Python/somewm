@@ -84,6 +84,11 @@ describe("somewm.pick", function()
                 protected_call = function(fn, ...)
                     return fn(...)
                 end,
+                string = {
+                    xml_escape = function(s)
+                        return s
+                    end,
+                },
                 table = {
                     join = function(...)
                         return { ... }
@@ -179,6 +184,10 @@ describe("somewm.pick", function()
             end
         end
         return table.concat(out, ",")
+    end
+
+    local function prompt_text()
+        return last_box.widget[1][1][1][1].text
     end
 
     local function counter_text()
@@ -362,19 +371,6 @@ describe("somewm.pick", function()
         assert.equals("typed", custom_query)
     end)
 
-    it("keeps the cursor visible on long queries and folds non-ASCII case", function()
-        pick.show({ items = { "a" }, width = 120, query = string.rep("a", 30) .. "END" })
-        local prompt_w, counter_w = last_box.widget[1][1][1][1], last_box.widget[1][1][1][3]
-        assert.is_nil(prompt_w.ellipsize)
-        assert.equals("right", counter_w.halign)
-        assert.is_truthy(prompt_w.text:find("^> …"))
-        assert.is_truthy(prompt_w.text:find("END▏$"))
-        if pcall(require, "lgi") then
-            pick.show({ items = { "Žluťoučký/kůň", "other" }, query = "žlu" })
-            assert.equals("Žluťoučký/kůň", shown_rows())
-        end
-    end)
-
     it("never opens while locked", function()
         _G.awesome.locked = true
         assert.is_false(pick.show({ items = { "alpha" } }))
@@ -489,6 +485,81 @@ describe("somewm.pick", function()
         pick.close()
         setters["1"]({ "stale" })
         assert.is_false(pick.is_open())
+    end)
+
+    it("masks the query in password mode", function()
+        local typed
+        pick.show({
+            prompt = "pw: ",
+            items = {},
+            password = true,
+            max_results = 0,
+            on_select_query = function(query)
+                typed = query
+            end,
+        })
+        local one_line = last_box.height
+        press("s")
+        press("€")
+        press("space")
+        assert.equals("pw: •••▏", prompt_text())
+        assert.equals("", counter_text())
+        press("Return")
+        assert.is_false(pick.is_open())
+        assert.equals("s€ ", typed)
+        pick.show({ items = {}, max_results = 1 })
+        assert.is_true(one_line < last_box.height)
+    end)
+
+    it("masks the custom row in password mode", function()
+        pick.show({ items = { "other" }, password = true, custom = true, query = "s€cret" })
+        assert.equals("••••••", shown_rows())
+        assert.is_falsy(shown_rows():find("cret", 1, true))
+    end)
+
+    it("shows a message above the input line, making room for it", function()
+        pick.show({ items = {}, max_results = 0 })
+        local one_line = last_box.height
+        pick.show({ items = {}, max_results = 0, password = true, message = "one\ntwo" })
+        local column = last_box.widget[1]
+        assert.equals("one\ntwo", column[1][1].text)
+        -- Ellipsizing would make the text wrap only at newlines.
+        assert.equals("none", column[1][1].ellipsize)
+        assert.is_truthy(column[2][1][1].text:find("^> "))
+        local two_lines = last_box.height
+        assert.equals(one_line + 2 * 16 + 2 + 2, two_lines)
+        pick.show({ items = {}, max_results = 0, message = string.rep("x", 400) })
+        assert.is_true(last_box.height > two_lines)
+
+        -- Word-wrapped lines are counted by words, not raw total width.
+        -- inner = 100 - 10 - 2 = 88 px; 7-char words are 56 px each, so 3 words take 3 lines.
+        pick.show({ items = {}, max_results = 0, width = 100, message = "aaaaaaa bbbbbbb ccccccc" })
+        assert.equals(one_line + 3 * 16 + 2 + 2, last_box.height)
+
+        -- A huge message is capped so the popup still fits into the work area.
+        pick.show({ items = {}, max_results = 0, message = string.rep("line\n", 80) })
+        assert.is_true(last_box.y + last_box.height + 2 <= focused_screen.workarea.y + focused_screen.workarea.height)
+
+        -- A message leaves less room for the rows on a small screen.
+        local short_screen = {
+            geometry = { x = 0, y = 0, width = 320, height = 200 },
+            workarea = { x = 0, y = 0, width = 320, height = 200 },
+        }
+        pick.show({ screen = short_screen, items = {}, max_results = 20, message = "one\ntwo" })
+        assert.is_true(last_box.y + last_box.height + 2 <= 200)
+    end)
+
+    it("keeps the cursor visible on long queries and folds non-ASCII case", function()
+        pick.show({ items = { "a" }, width = 120, query = string.rep("a", 30) .. "END" })
+        local prompt_w, counter_w = last_box.widget[1][1][1][1], last_box.widget[1][1][1][3]
+        assert.is_nil(prompt_w.ellipsize)
+        assert.equals("right", counter_w.halign)
+        assert.is_truthy(prompt_w.text:find("^> …"))
+        assert.is_truthy(prompt_w.text:find("END▏$"))
+        if pcall(require, "lgi") then
+            pick.show({ items = { "Žluťoučký/kůň", "other" }, query = "žlu" })
+            assert.equals("Žluťoučký/kůň", shown_rows())
+        end
     end)
 
     it("takes the keyboard focus from the client and gives it back", function()
