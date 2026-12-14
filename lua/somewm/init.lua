@@ -16,6 +16,7 @@ local submodules = {
     inspector = "somewm.inspector",
     layout_animation = "somewm.layout_animation",
     memory = "somewm.memory",
+    pick = "somewm.pick",
 }
 
 return setmetatable({}, {
