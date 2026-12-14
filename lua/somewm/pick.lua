@@ -14,6 +14,8 @@
 --        query = "initial text",                                     -- optional
 --        custom = true,                                              -- optional
 --        max_results = 15,                                           -- optional (default 15)
+--        password = true,                                            -- optional
+--        message = "Some explanation\nover more lines",              -- optional
 --        filter = false,                                             -- optional
 --        on_change = function(query, set_items) ... end,             -- optional
 --        width = 600,                                                -- optional
@@ -33,6 +35,13 @@
 -- labels is offered as the first entry, so Return accepts the typed
 -- text even when it is a prefix of another item; `on_select` then gets
 -- the query string as the item.
+--
+-- With `password`, the query is shown as bullets, also in the row
+-- `custom` adds, and the counter is hidden. With `max_results = 0` there is no list at all, just the
+-- input line, e.g. for a password prompt using `on_select_query`.
+--
+-- A `message` is shown above the input line, wrapped to the width of
+-- the popup.
 --
 -- With `filter = false`, the items are always shown as they are. The
 -- `on_change` callback is called when the picker opens and after every
@@ -145,6 +154,34 @@ local function theme(name, fallback)
     return v
 end
 
+-- Count lines after word wrapping, matching Clay's word-wrap layout.
+local function count_wrapped_lines(msg, inner, measure)
+    local lines = 0
+    for text in (msg .. "\n"):gmatch("([^\n]*)\n") do
+        if text == "" or measure(text) <= inner then
+            lines = lines + 1
+        else
+            local cur, n = "", 0
+            for w in text:gmatch("%S+") do
+                if cur ~= "" and measure(cur .. " " .. w) <= inner then
+                    cur = cur .. " " .. w
+                else
+                    if cur ~= "" then
+                        n = n + 1
+                    end
+                    local ww = measure(w)
+                    cur = ww > inner and "" or w
+                    if ww > inner then
+                        n = n + math.ceil(ww / inner)
+                    end
+                end
+            end
+            lines = lines + n + ((cur ~= "" or n == 0) and 1 or 0)
+        end
+    end
+    return lines
+end
+
 -- Return the subset of entries matching the query, entries whose label
 -- starts with the query first, otherwise preserving the original order.
 local function filter(entries, query)
@@ -253,6 +290,7 @@ function pick.show(args)
     local border = dpi(1, s)
     local row_h = fh + 2 * row_padding
     local area = s.workarea or s.geometry
+
     local width = math.min(area.width, args.width or math.max(dpi(400, s), math.floor(area.width / 2)))
     local inner = math.max(1, width - 2 * padding - 2 * row_padding)
 
@@ -266,8 +304,38 @@ function pick.show(args)
         return utf8_len(text) * fh / 2
     end
 
+    -- The message, if any, wrapped; the textbox cannot tell its
+    -- height for a width, so count the wrapped lines from their widths
+    -- and cap them so the input line always fits inside the work area.
+    local message, message_h
+    if args.message and args.message ~= "" then
+        local max_msg_h = math.max(0, area.height - 2 * border - 2 * padding - row_h)
+        local max_msg_lines = math.max(0, math.floor((max_msg_h - 2 * row_padding - row_spacing) / fh))
+        if max_msg_lines > 0 then
+            local lines = math.min(max_msg_lines, count_wrapped_lines(args.message, inner, measure_width))
+            message_h = lines * fh + 2 * row_padding + row_spacing
+            message = wibox.widget({
+                {
+                    widget = wibox.widget.textbox,
+                    font = font,
+                    text = args.message,
+                    wrap = "word_char",
+                    -- A textbox ellipsizes by default, and then wraps
+                    -- only at newlines.
+                    ellipsize = "none",
+                    forced_height = lines * fh,
+                },
+                left = row_padding,
+                right = row_padding,
+                top = row_padding,
+                bottom = row_padding + row_spacing,
+                widget = wibox.container.margin,
+            })
+        end
+    end
+
     -- Show only as many rows as fit into the work area.
-    local room = area.height - 2 * border - 2 * padding - row_h - line
+    local room = area.height - 2 * border - 2 * padding - row_h - line - (message_h or 0)
     max_results = math.min(max_results, math.max(0, math.floor(room / (row_h + row_spacing))))
 
     local entries
@@ -346,10 +414,10 @@ function pick.show(args)
             inst.offset = math.max(0, inst.selected - 1)
         end
 
-        local shown = inst.query
+        local shown = args.password and string.rep("•", utf8_len(inst.query)) or inst.query
         local pfx = args.prompt or "> "
         local real = (inst.matches[1] and inst.matches[1].custom) and n - 1 or n
-        local count_text = max_results == 0 and "" or string.format("%d/%d", real, #entries)
+        local count_text = (args.password or max_results == 0) and "" or string.format("%d/%d", real, #entries)
         counter.text = count_text
         local prompt_max = math.max(fh, inner - measure_width(count_text) - dpi(8, s))
         local full = pfx .. shown .. "▏"
@@ -383,7 +451,12 @@ function pick.show(args)
             local e = inst.matches[idx]
             local r = rows[i]
             if e then
-                r.text.text = (e.label:gsub("[\r\n]+", " "))
+                if e.custom and args.password then
+                    -- The custom row is the query itself; mask it too.
+                    r.text.text = string.rep("•", utf8_len(e.label))
+                else
+                    r.text.text = (e.label:gsub("[\r\n]+", " "))
+                end
                 if idx == inst.selected then
                     r.bg.bg = bg_focus
                     r.bg.fg = fg_focus
@@ -542,6 +615,9 @@ function pick.show(args)
             widget = wibox.container.margin,
         })
     end
+    if message then
+        table.insert(column, 1, message)
+    end
     box.widget = wibox.widget({
         column,
         margins = padding,
@@ -564,6 +640,7 @@ function pick.show(args)
     if max_results == 0 then
         box.height = 2 * padding + row_h
     end
+    box.height = box.height + (message_h or 0)
     box.x = area.x + math.floor((area.width - width) / 2)
     box.y = math.max(area.y, area.y + math.floor((area.height - box.height - 2 * border) / 3))
 
