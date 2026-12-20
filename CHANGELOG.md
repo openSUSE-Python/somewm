@@ -13,6 +13,7 @@ All notable changes to somewm will be documented in this file.
 - `ui.box` draws a box with size, layout, paint, content, animation, position, attachment, cursor and input_passthrough words, nested or alone, with pointer signals, as the first pieces of the 2.2 `ui` preview.
 - `screen.tree`, `client.parent` and `client.children` expose the compositor's node tree. Client nodes can be reordered among their siblings.
 - `somewm.pick` shows a filterable list-and-select popup, in the manner of rofi or dmenu, with an optional custom entry, password mode, message, and live items computed from the query. It is themed with `beautiful.pick_*`.
+- `somewm.launcher` is an optional application launcher on `somewm.pick`: it reads the desktop entries asynchronously, puts the recently started applications first, and runs the query as a shell command when nothing matches. It is not bound by default.
 - While the session is locked, a lock cover's node reports `layer` as `lock_cover` and the lock surface's node as `lock_surface`.
 - The bundled lockscreen shows the number of failed attempts, a countdown while PAM delays the next attempt, and PAM's message when it sends one, such as an account lockout.
 - `require("somewm").memory.stats()` reports the compositor's resident size and the bytes held by the Lua heap, the renderer's pixel buffers, the layout arenas, the wallpaper and the C heap.
