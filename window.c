@@ -165,7 +165,6 @@ arrange(Monitor *m)
 {
 	lua_State *L;
 	screen_t *screen;
-	Client *c;
 
 	if (!m || !m->wlr_output->enabled)
 		return;
@@ -175,17 +174,8 @@ arrange(Monitor *m)
 	if (!L)
 		return;
 
-	/* Suspend the surfaces this monitor is no longer showing. Node
-	 * visibility is not set here: the reconciler owns the enabled bit, and
-	 * the mark below is what makes it re-derive one. */
-	foreach(client, globalconf.clients) {
-		c = *client;
-		if (!c->mon || c->mon != m || !client_is_mapped(c))
-			continue;
-
-		client_set_suspended(c, !client_isvisible(c));
-	}
-
+	/* Node visibility is not set here: the reconciler owns the enabled
+	 * bit, and this mark makes it re-derive one. */
 	if (m->declare)
 		declare_output_mark_dirty(m->declare);
 
@@ -587,6 +577,8 @@ destroydecoration(struct wl_listener *listener, void *data)
 	c->decoration = NULL;
 }
 
+struct wl_list unmapped_clients = { &unmapped_clients, &unmapped_clients };
+
 /** Remove all wl_listeners from a client.
  * Extracted from destroynotify's cleanup path. Handles XDG vs XWayland,
  * mapped vs unmapped states, decoration, and foreign_toplevel listeners.
@@ -599,6 +591,10 @@ client_remove_all_listeners(client_t *c)
 	wl_list_remove(&c->set_title.link);
 	wl_list_remove(&c->request_fullscreen.link);
 	if (c->client_type != XDGShell) {
+		if (c->unmapped_link.next) {
+			wl_list_remove(&c->unmapped_link);
+			c->unmapped_link.next = c->unmapped_link.prev = NULL;
+		}
 		wl_list_remove(&c->activate.link);
 		wl_list_remove(&c->associate.link);
 		wl_list_remove(&c->configure.link);
@@ -657,9 +653,13 @@ client_reregister_listeners(client_t *c)
 		LISTEN(&xsurface->events.set_hints, &c->set_hints, sethints);
 		LISTEN(&xsurface->events.set_title, &c->set_title, updatetitle);
 
+		/* An associated surface may exist before it maps. */
 		if (xsurface->surface) {
 			LISTEN(&xsurface->surface->events.map, &c->map, mapnotify);
 			LISTEN(&xsurface->surface->events.unmap, &c->unmap, unmapnotify);
+		} else {
+			c->map.link.next = c->map.link.prev = NULL;
+			c->unmap.link.next = c->unmap.link.prev = NULL;
 		}
 	} else
 	{
@@ -868,6 +868,10 @@ mapnotify(struct wl_listener *listener, void *data)
 	 * from arrays and invalidated window, but kept the Lua reference alive.
 	 * Restore the client to a manageable state before proceeding. */
 	if (c->client_type == X11 && c->window == XCB_NONE) {
+		if (c->unmapped_link.next) {
+			wl_list_remove(&c->unmapped_link);
+			c->unmapped_link.next = c->unmapped_link.prev = NULL;
+		}
 		c->window = c->surface.xwayland->window_id;
 		client_array_push(&globalconf.clients, c);
 	}
@@ -1862,6 +1866,8 @@ unmapnotify(struct wl_listener *listener, void *data)
 		 * which is what emits "unfocus" + property::active=false.
 		 * destroynotify() will see client already removed from array and skip. */
 		client_unmanage(c, CLIENT_UNMANAGE_UNMAP);
+		if (c->client_type == X11)
+			wl_list_insert(&unmapped_clients, &c->unmapped_link);
 	}
 
 	if (c->client_type == XDGShell) {
@@ -1983,6 +1989,15 @@ void window_track_surfaces(void)
     wl_signal_add(&compositor->events.destroy, &compositor_destroy_listener);
 }
 
+/* The mapped client whose toplevel surface this is. Subsurfaces and
+ * popups return NULL. */
+static Client *surface_toplevel_client(struct wlr_surface *surface)
+{
+    Client *c = NULL;
+    toplevel_from_wlr_surface(surface, &c, NULL);
+    return c && client_surface(c) == surface && client_is_mapped(c) ? c : NULL;
+}
+
 static struct surface_output *surface_output_get(struct wlr_surface *surface,
         Monitor *m, bool create)
 {
@@ -1993,6 +2008,12 @@ static struct surface_output *surface_output_get(struct wlr_surface *surface,
         wl_list_for_each(s, &t->outputs, link)
             if (s->output == m) return s;
         if (!create) return NULL;
+        /* The first output to sample a toplevel wakes it. declare_output_frame()
+         * samples in the same call that reconciles, so the wake and a new size
+         * leave in one configure. */
+        Client *c;
+        if (wl_list_empty(&t->outputs) && (c = surface_toplevel_client(surface)))
+            client_set_suspended(c, false);
         s = ecalloc(1, sizeof(*s));
         s->output = m;
         pixman_region32_init(&s->damage);
@@ -2074,6 +2095,13 @@ void window_surface_sweep(Monitor *m, bool remove_all)
             pixman_region32_fini(&s->damage);
             free(s);
             if (entered) surface_scale_update(t->surface);
+            /* A hidden client no output samples is suspended. A disabled
+             * output, a locked session or a move between outputs leaves a
+             * visible client awake. */
+            Client *c;
+            if (wl_list_empty(&t->outputs) && (c = surface_toplevel_client(t->surface))
+                    && !client_isvisible(c))
+                client_set_suspended(c, true);
         }
     }
     if (remove_all && globalconf_L) some_recompute_idle_inhibit();

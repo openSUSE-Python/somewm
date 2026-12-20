@@ -22,10 +22,20 @@ local lockscreen = {}
 
 -- State
 local initialized = false
-local surfaces = {}  -- keyed by screen
+local covers = {}  -- cover wibox per non-interactive screen
+-- The one password surface. It is built once, stays registered with
+-- awesome.set_lock_surface() and moves to whichever screen holds the UI, so
+-- losing a screen (even the last one) never leaves the session without it.
+local password_wb = nil
 local interactive_screen = nil
 local password = ""
 local grabber = nil
+local failed_attempts = 0
+local failure_recent = false  -- for 2 seconds after a failure PAM set no delay on
+local caps_lock = false
+local verifying = false  -- from Return until the attempt has a result
+local countdown = nil  -- refreshes the status each second while PAM delays
+local failure_flash = nil  -- ends failure_recent
 
 -- Widget references (for interactive surface)
 local password_dots = nil
@@ -76,6 +86,41 @@ local function set_status(text, is_error)
     if not status_text then return end
     local color = is_error and config.error_color or config.fg_color
     status_text.markup = string.format('<span foreground="%s">%s</span>', color, text)
+end
+
+-- The only writer of the status text besides "Verifying...". Starts the
+-- countdown while PAM delays the next attempt and stops it at 0.
+local function refresh_status()
+    local delay, message = awesome._auth_status()
+    if delay > 0 then
+        if not countdown.started then countdown:start() end
+    elseif countdown.started then
+        countdown:stop()
+    end
+    -- The delay text adds its own period after the reason.
+    local reason = message
+        and gears.string.xml_escape((message:gsub("%s+$", ""):gsub("%.$", "")))
+        or "Wrong password"
+    if delay > 0 then
+        set_status(string.format("%s. Try again in %ds", reason, math.ceil(delay)), true)
+    elseif failure_recent then
+        set_status(reason, true)
+    elseif caps_lock then
+        set_status("Caps Lock is on", true)
+    elseif failed_attempts == 1 then
+        set_status("Enter password to unlock (1 failed attempt)", false)
+    elseif failed_attempts > 1 then
+        set_status(string.format("Enter password to unlock (%d failed attempts)",
+            failed_attempts), false)
+    else
+        set_status("Enter password to unlock", false)
+    end
+end
+
+local function stop_status_timers()
+    failure_recent = false
+    if countdown.started then countdown:stop() end
+    if failure_flash.started then failure_flash:stop() end
 end
 
 -- Build the interactive layout (clock + date + password + status)
@@ -230,43 +275,64 @@ local function create_cover(s)
     return wb
 end
 
--- Create the interactive wibox for the password screen
-local function create_interactive(s)
-    local layout = build_root(true)
-    local wb = wibox({
-        visible = false,
-        ontop = true,
-        bg = config.bg_color,
-        x = s.geometry.x,
-        y = s.geometry.y,
-        width = s.geometry.width,
-        height = s.geometry.height,
-        widget = layout,
-    })
-    awesome.set_lock_surface(wb)
-    return wb
-end
-
-local function set_visibility_all_surfaces(visible)
-    for _, wb in pairs(surfaces) do
-        wb.visible = visible
+-- Hide and unregister the cover on a screen, if it has one
+local function remove_cover(s)
+    local wb = covers[s]
+    if wb then
+        wb.visible = false
+        awesome.remove_lock_cover(wb)
+        covers[s] = nil
     end
 end
 
--- Rebuild all lock surfaces for current screen layout
+-- Put the password surface on a screen, building and registering it the
+-- first time. It replaces that screen's cover.
+local function place_password(s)
+    remove_cover(s)
+    interactive_screen = s
+    if not password_wb then
+        password_wb = wibox({
+            visible = false,
+            ontop = true,
+            bg = config.bg_color,
+            x = s.geometry.x,
+            y = s.geometry.y,
+            width = s.geometry.width,
+            height = s.geometry.height,
+            widget = build_root(true),
+        })
+        awesome.set_lock_surface(password_wb)
+    else
+        password_wb:geometry(s.geometry)
+    end
+    if awesome.locked then
+        password_wb.visible = true
+    end
+end
+
+local function set_visibility_all_surfaces(visible)
+    for _, wb in pairs(covers) do
+        wb.visible = visible
+    end
+    if password_wb then
+        password_wb.visible = visible
+    end
+end
+
+-- Build the lock surfaces for the current screen layout
 local function rebuild_surfaces()
-    -- Clean up existing surfaces
     set_visibility_all_surfaces(false)
     awesome.clear_lock_covers()
-    surfaces = {}
+    covers = {}
+    interactive_screen = nil
 
-    interactive_screen = get_interactive_screen()
-
+    local target = get_interactive_screen()
+    if target then
+        place_password(target)
+    end
     for s in screen do
-        if s == interactive_screen then
-            surfaces[s] = create_interactive(s)
-        else
-            surfaces[s] = create_cover(s)
+        if s ~= interactive_screen then
+            covers[s] = create_cover(s)
         end
     end
 end
@@ -312,48 +378,56 @@ function lockscreen.init(opts)
         config.wallpaper = gears.surface.load(config.wallpaper)
     end
 
+    countdown = gears.timer({ timeout = 1, callback = refresh_status })
+    failure_flash = gears.timer({
+        timeout = 2,
+        single_shot = true,
+        callback = function()
+            failure_recent = false
+            refresh_status()
+        end,
+    })
+
     -- Build surfaces for all screens
     rebuild_surfaces()
 
     -- Handle screen hotplug
     screen.connect_signal("added", function(s)
-        if not surfaces[s] then
-            surfaces[s] = create_cover(s)
-            -- If we're currently locked, show the new cover immediately
+        if s == interactive_screen or covers[s] then return end
+        if not interactive_screen then
+            -- No screen holds the password UI (the last one went away, or
+            -- there was none at init): this one takes it, so the session
+            -- can still be unlocked.
+            place_password(s)
+        else
+            covers[s] = create_cover(s)
             if awesome.locked then
-                surfaces[s].visible = true
+                covers[s].visible = true
             end
         end
     end)
 
     screen.connect_signal("removed", function(s)
-        local wb = surfaces[s]
-        if wb then
-            wb.visible = false
-            if s == interactive_screen then
-                -- Interactive screen removed during lock - migrate
-                awesome.clear_lock_surface()
-                surfaces[s] = nil
-                -- Pick a new interactive screen
-                interactive_screen = screen.primary or screen[1]
-                if interactive_screen and not surfaces[interactive_screen] then
-                    surfaces[interactive_screen] = create_interactive(interactive_screen)
-                    if awesome.locked then
-                        surfaces[interactive_screen].visible = true
-                    end
-                elseif interactive_screen and surfaces[interactive_screen] then
-                    -- Convert existing cover to interactive
-                    awesome.remove_lock_cover(surfaces[interactive_screen])
-                    surfaces[interactive_screen] = create_interactive(interactive_screen)
-                    if awesome.locked then
-                        surfaces[interactive_screen].visible = true
-                    end
+        remove_cover(s)
+        if s ~= interactive_screen then return end
+        -- The password UI's screen is going away: move it to another one.
+        -- During "removed" the screen is still in the list and can still be
+        -- screen.primary, so skip it.
+        interactive_screen = nil
+        local target = screen.primary ~= s and screen.primary or nil
+        if not target then
+            for other in screen do
+                if other ~= s then
+                    target = other
+                    break
                 end
-            else
-                awesome.remove_lock_cover(wb)
-                surfaces[s] = nil
             end
         end
+        if target then
+            place_password(target)
+        end
+        -- With no screen left the password surface stays registered, so
+        -- awesome.lock() keeps working; the next "added" screen gets it.
     end)
 
     -- A surface is always its screen's box: outputs come up at scale 1 and
@@ -361,9 +435,11 @@ function lockscreen.init(opts)
     -- the layout, both of which move or resize a screen that already has a
     -- surface. The widget tree follows the new box; nothing is rebuilt.
     screen.connect_signal("property::geometry", function(s)
-        local wb = surfaces[s]
-        if wb then
-            wb:geometry(s.geometry)
+        if s == interactive_screen and password_wb then
+            password_wb:geometry(s.geometry)
+        end
+        if covers[s] then
+            covers[s]:geometry(s.geometry)
         end
     end)
 
@@ -371,7 +447,11 @@ function lockscreen.init(opts)
     awesome.connect_signal("lock::activate", function()
         password = ""
         if password_dots then password_dots.text = "" end
-        set_status("Enter password to unlock", false)
+        failed_attempts = 0
+        caps_lock = false
+        verifying = false
+        stop_status_timers()
+        refresh_status()
 
         -- Show all lock surfaces
         set_visibility_all_surfaces(true)
@@ -384,24 +464,31 @@ function lockscreen.init(opts)
             -- them right away, it is computationally more efficient.
             mask_modkeys = true,
             keypressed_callback = function(_, mod, key, _)
+                caps_lock = mod ~= nil and has_caps_lock(mod)
                 if key == "Return" then
+                    if verifying or awesome._auth_status() > 0 then return end
+                    verifying = true
                     set_status("Verifying...", false)
                     gears.timer.start_new(0.05, function()
+                        verifying = false
                         if awesome.authenticate(password) then
                             awesome.unlock()
                         else
+                            failed_attempts = failed_attempts + 1
                             password = ""
                             if password_dots then password_dots.text = "" end
-                            set_status("Wrong password, try again", true)
-                            gears.timer.start_new(2, function()
-                                if awesome.locked then
-                                    set_status("Enter password to unlock", false)
-                                end
-                                return false
-                            end)
+                            if awesome._auth_status() > 0 then
+                                failure_recent = false
+                                failure_flash:stop()
+                            else
+                                failure_recent = true
+                                failure_flash:again()
+                            end
+                            refresh_status()
                         end
                         return false
                     end)
+                    return
                 elseif key == "BackSpace" then
                     if #password > 0 then
                         -- Keygrabber delivers one character per event, so
@@ -432,15 +519,7 @@ function lockscreen.init(opts)
                         password_dots.text = string.rep("\xE2\x97\x8F", utf8_len(password))
                     end
                 end
-                -- Show caps lock warning when typing (but not over error messages)
-                if mod and has_caps_lock(mod) and awesome.locked then
-                    if not status_text or not status_text.markup
-                        or not status_text.markup:find("Wrong password") then
-                        set_status("Caps Lock is on", true)
-                    end
-                elseif password == "" and key ~= "Return" then
-                    set_status("Enter password to unlock", false)
-                end
+                refresh_status()
             end,
         })
     end)
@@ -450,6 +529,7 @@ function lockscreen.init(opts)
         set_visibility_all_surfaces(false)
         password = ""
         if password_dots then password_dots.text = "" end
+        stop_status_timers()
         if grabber then
             grabber:stop()
             grabber = nil

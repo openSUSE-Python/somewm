@@ -6,12 +6,9 @@
  * from previous Lua states become no-ops instead of SEGVing, and each
  * generation says so once.
  *
- * A canary, not a safety net, and the difference matters. It can only speak
- * once libffi has already walked the closure's cif to marshal the call, and
- * that cif lives in the Lua state: close the state and the walk reads freed
- * memory, killing the process before the wrapper below is ever entered. What
- * actually keeps a state's callbacks from outliving it is every module
- * releasing what it registered on "exit"; a block here means one did not.
+ * Libffi marshals the call before entering the wrapper, so the closure
+ * keeps its own copy of the call interface and its types. Modules still
+ * need to release their registrations on "exit".
  *
  * Build: shared_library in meson.build
  * Usage: LD_PRELOAD=/usr/local/lib/liblgi_closure_guard.so somewm
@@ -94,7 +91,38 @@ typedef struct {
 	void (*real_fn)(ffi_cif *, void *, void **, void *);
 	void *real_user_data;
 	gint generation;
+	ffi_cif cif;
+	ffi_cif *original_cif;
+	GPtrArray *type_storage;
 } LgiGuardWrapper;
+
+/* Both the argument array and nested type descriptions can belong to Lua. */
+static ffi_type *
+guard_copy_type(LgiGuardWrapper *w, const ffi_type *type)
+{
+	ffi_type *copy = g_new(ffi_type, 1);
+	*copy = *type;
+	g_ptr_array_add(w->type_storage, copy);
+
+	if (type->elements) {
+		size_t count = 0;
+		while (type->elements[count])
+			count++;
+		copy->elements = g_new0(ffi_type *, count + 1);
+		g_ptr_array_add(w->type_storage, copy->elements);
+		for (size_t i = 0; i < count; i++)
+			copy->elements[i] = guard_copy_type(w, type->elements[i]);
+	}
+	return copy;
+}
+
+static void
+guard_wrapper_free(gpointer data)
+{
+	LgiGuardWrapper *w = data;
+	g_ptr_array_unref(w->type_storage);
+	g_free(w);
+}
 
 /* Closures wrapped and not yet freed, keyed by the address libffi was given.
  * The counters above only ever grow, so they cannot answer the question a
@@ -200,6 +228,121 @@ lgi_closure_is_valid(void *closure_arg)
 	return valid;
 }
 
+static int
+lgi_guard_resume_trampoline(lua_State *L)
+{
+	lua_State *coro = lua_tothread(L, lua_upvalueindex(1));
+	if (!coro)
+		return luaL_error(L, "invalid coroutine target");
+
+	int nargs = lua_gettop(L);
+	if (nargs > 0) {
+		if (!lua_checkstack(coro, nargs))
+			return luaL_error(L, "too many arguments to resume coroutine");
+		lua_xmove(L, coro, nargs);
+	}
+
+#if LUA_VERSION_NUM >= 504
+	int nres = 0;
+	int res = lua_resume(coro, L, nargs, &nres);
+#elif LUA_VERSION_NUM >= 502
+	int res = lua_resume(coro, L, nargs);
+	int nres = lua_gettop(coro);
+#else
+	int res = lua_resume(coro, nargs);
+	int nres = lua_gettop(coro);
+#endif
+
+	if (res != 0 && res != LUA_YIELD) {
+		lua_xmove(coro, L, 1);
+		return lua_error(L);
+	}
+
+	if (nres > 0) {
+		if (!lua_checkstack(L, nres))
+			return luaL_error(L, "too many results from coroutine");
+		lua_xmove(coro, L, nres);
+	}
+	return nres;
+}
+
+/* Redirect a yielded coroutine closure through a C trampoline so lgi marshals
+ * C arguments onto a fresh non-yielded thread instead of the suspended one.
+ *
+ * When closure->target_ref == LUA_NOREF, lgi's closure_callback marshals
+ * arguments onto the yielded coroutine before calling lua_resume(). Under
+ * LuaJIT, any lj_err_throw() during marshaling (a JIT trace abort or a caught
+ * pcall error inside lgi's lazy class loader) resets thread_L->status to 0,
+ * causing lua_resume() to treat the yielded coroutine as unstarted and try to
+ * call the saved bytecode PC on the stack as a number.
+ *
+ * Replacing target_ref with a C closure holding thread_L makes lgi take its
+ * callable path: seeing lua_status(thread_L) != 0, lgi allocates a fresh
+ * thread (status 0), marshals arguments there, and calls the trampoline via
+ * lua_pcall(), which moves the arguments onto thread_L and calls lua_resume().
+ * lgi_closure_destroy() unrefs target_ref when the block is freed.
+ *
+ * lgi commit 44db274a8 (2017-11-19) marshals on a separate thread and fixes
+ * this in lgi. No lgi release contains it, 0.9.2 is the latest. Delete this
+ * function and the trampoline once every lgi somewm runs with has it. */
+static void
+lgi_guard_wrap_yielded_coroutine(void *closure_arg)
+{
+	LgiFfiClosure *closure = closure_arg;
+	if (!closure || !closure->block || !closure->created ||
+	    closure->target_ref != LUA_NOREF)
+		return;
+
+	LgiFfiClosureBlock *block = closure->block;
+	lua_State *L = block->callback.L;
+	if (!L)
+		return;
+
+	int top = lua_gettop(L);
+	if (!lua_checkstack(L, 2))
+		return;
+
+	lua_rawgeti(L, LUA_REGISTRYINDEX, block->callback.thread_ref);
+	if (lua_type(L, -1) != LUA_TTHREAD) {
+		lua_settop(L, top);
+		return;
+	}
+	lua_State *thread_L = lua_tothread(L, -1);
+	if (!thread_L || lua_status(thread_L) != LUA_YIELD) {
+		lua_settop(L, top);
+		return;
+	}
+	if (thread_L != L && !lua_checkstack(thread_L, 2)) {
+		lua_settop(L, top);
+		return;
+	}
+
+	/* Convert every created coroutine closure in this block before lgi
+	 * overwrites block->callback.thread_ref with its fresh thread. */
+	lua_pushvalue(L, -1);
+	lua_pushcclosure(L, lgi_guard_resume_trampoline, 1);
+	closure->target_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+
+	if (block->ffi_closure.created &&
+	    &block->ffi_closure != closure &&
+	    block->ffi_closure.target_ref == LUA_NOREF) {
+		lua_pushvalue(L, -1);
+		lua_pushcclosure(L, lgi_guard_resume_trampoline, 1);
+		block->ffi_closure.target_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	}
+	for (int i = 0; i < block->closures_count; i++) {
+		LgiFfiClosure *sib = block->ffi_closures[i];
+		if (sib && sib != closure && sib->created &&
+		    sib->target_ref == LUA_NOREF) {
+			lua_pushvalue(L, -1);
+			lua_pushcclosure(L, lgi_guard_resume_trampoline, 1);
+			sib->target_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+		}
+	}
+
+	lua_settop(L, top);
+}
+
 static void
 lgi_guard_callback(ffi_cif *cif, void *ret, void **args, void *user_data)
 {
@@ -216,7 +359,7 @@ lgi_guard_callback(ffi_cif *cif, void *ret, void **args, void *user_data)
 				"callback from generation %d (ready %d); a "
 				"module did not release what it registered "
 				"on \"exit\"\n", w->generation, ready);
-		if (ret && cif->rtype && cif->rtype->size > 0)
+		if (ret && cif->rtype->type != FFI_TYPE_VOID)
 			memset(ret, 0, cif->rtype->size);
 		return;
 	}
@@ -224,12 +367,14 @@ lgi_guard_callback(ffi_cif *cif, void *ret, void **args, void *user_data)
 	/* Validate Lgi internal state before dispatch */
 	if (!lgi_closure_is_valid(w->real_user_data)) {
 		g_atomic_int_add(&lgi_guard_blocked, 1);
-		if (ret && cif->rtype && cif->rtype->size > 0)
+		if (ret && cif->rtype->type != FFI_TYPE_VOID)
 			memset(ret, 0, cif->rtype->size);
 		return;
 	}
 
-	w->real_fn(cif, ret, args, w->real_user_data);
+	lgi_guard_wrap_yielded_coroutine(w->real_user_data);
+
+	w->real_fn(w->original_cif, ret, args, w->real_user_data);
 }
 
 /* ================================================================
@@ -289,22 +434,33 @@ ffi_prep_closure_loc_impl(ffi_closure *closure, ffi_cif *cif,
 	if (!is_lgi_function(fun))
 		return real_ffi_prep(closure, cif, fun, user_data, codeloc);
 
-	LgiGuardWrapper *w = malloc(sizeof(*w));
-	if (!w)
-		return real_ffi_prep(closure, cif, fun, user_data, codeloc);
+	LgiGuardWrapper *w = g_new(LgiGuardWrapper, 1);
+	w->type_storage = g_ptr_array_new_with_free_func(g_free);
+	w->original_cif = cif;
+	w->cif = *cif;
+	w->cif.rtype = guard_copy_type(w, cif->rtype);
+	w->cif.arg_types = g_new(ffi_type *, cif->nargs);
+	g_ptr_array_add(w->type_storage, w->cif.arg_types);
+	for (unsigned int i = 0; i < cif->nargs; i++)
+		w->cif.arg_types[i] = guard_copy_type(w, cif->arg_types[i]);
 
 	w->real_fn = fun;
 	w->real_user_data = user_data;
 	w->generation = g_atomic_int_get(&lgi_guard_generation);
-	g_atomic_int_add(&lgi_guard_wrapped, 1);
+	ffi_status status = real_ffi_prep(closure, &w->cif, lgi_guard_callback, w, codeloc);
+	if (status != FFI_OK) {
+		guard_wrapper_free(w);
+		return status;
+	}
 
+	g_atomic_int_add(&lgi_guard_wrapped, 1);
 	g_mutex_lock(&live_lock);
 	if (!live_closures)
-		live_closures = g_hash_table_new_full(NULL, NULL, NULL, free);
+		live_closures = g_hash_table_new_full(NULL, NULL, NULL, guard_wrapper_free);
 	g_hash_table_insert(live_closures, closure, w);
 	g_mutex_unlock(&live_lock);
 
-	return real_ffi_prep(closure, cif, lgi_guard_callback, w, codeloc);
+	return status;
 }
 
 static void (*real_ffi_closure_free)(void *) = NULL;
