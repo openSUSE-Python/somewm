@@ -2548,11 +2548,6 @@ client_set_minimized(lua_State *L, int cidx, bool s)
 			c->node->hidden = c->minimized || c->hidden;
 		client_visibility_changed();
 
-		/* xdg state is not set here. property::minimized below reaches
-		 * arrange(), which calls client_set_suspended() - one configure
-		 * carrying suspended and the new size together, instead of a bare
-		 * suspended change a frame ahead of the size. */
-
 		if(c->toplevel_handle)
 			wlr_foreign_toplevel_handle_v1_set_minimized(c->toplevel_handle, s);
 
