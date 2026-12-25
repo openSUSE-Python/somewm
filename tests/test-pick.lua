@@ -59,7 +59,7 @@ runner.run_steps({
         assert(pick.show({ items = { "a" }, width = 160, query = string.rep("x", 40) .. "TAIL" }))
         return true
     end,
-    wait_for_tree("TAIL▏"),
+    wait_for_tree("TAIL"),
     function()
         selected, selected_query = nil, nil
         assert(pick.show({
@@ -72,6 +72,17 @@ runner.run_steps({
         }))
         press("Return")
         assert(selected == nil and selected_query == "secret")
+
+        -- Editing at the cursor with the XKB names of the keys.
+        selected_query = nil
+        assert(pick.show({ items = {}, max_results = 0, query = "aůc", on_select_query = on_query }))
+        press("Left")
+        press("Delete")
+        press("Left")
+        press("BackSpace")
+        press("b")
+        press("Return")
+        assert(selected_query == "bc", "cursor editing failed: " .. tostring(selected_query))
         assert(#clay_warnings == 0, "unexpected Clay warnings: " .. table.concat(clay_warnings, "; "))
         return true
     end,

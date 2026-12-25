@@ -52,8 +52,13 @@
 -- Keys: type to filter (all space-separated words must match, case
 -- insensitively), Up/Down, Tab/Shift+Tab or C-p/C-n (C-k/C-j) to move,
 -- Page_Up/Page_Down to jump a page, Home/End, Return (or C-m) to
--- select, Escape/C-g/C-[/C-c to dismiss, BackSpace deletes a
--- character, C-w (C-BackSpace) a word, C-u the whole query. Mouse
+-- select, Escape/C-g/C-[/C-c to dismiss. The query is edited at a
+-- cursor: Left/Right (C-b/C-f) move by a character, C-Left/C-Right
+-- (M-b/M-f) by a word, C-a/C-e to the start/end; BackSpace and
+-- Delete (C-d) delete a character, M-BackSpace and M-d a word,
+-- C-w (C-BackSpace) the whitespace-separated word, and C-u
+-- everything before the cursor. Words for moving are runs of
+-- letters, digits, underscores and non-ASCII characters. Mouse
 -- button 1 selects a row, the wheel moves the selection.
 --
 -- While open, the picker holds a keygrabber and takes the keyboard
@@ -101,6 +106,14 @@
 -- @beautiful beautiful.pick_border_color
 -- @tparam[opt=beautiful.pick_fg] color pick_border_color
 
+--- The colour of the cursor in the input line.
+-- @beautiful beautiful.pick_cursor_color
+-- @tparam[opt=beautiful.pick_fg] color pick_cursor_color
+
+--- The width of the cursor in the input line, in pixels.
+-- @beautiful beautiful.pick_cursor_width
+-- @tparam[opt=dpi(2)] number pick_cursor_width
+
 local awful = require("awful")
 local beautiful = require("beautiful")
 local gears = require("gears")
@@ -129,21 +142,69 @@ local function utf8_len(s)
     return n
 end
 
--- Remove the last UTF-8 codepoint from the string.
-local function drop_last_char(s)
-    local i = #s
-    if i == 0 then
-        return s
-    end
-    while i > 1 and s:byte(i) >= 0x80 and s:byte(i) < 0xC0 do
-        i = i - 1
-    end
-    return s:sub(1, i - 1)
-end
-
 -- Remove the last word (and the whitespace following it).
 local function drop_last_word(s)
     return (s:gsub("%s*$", ""):gsub("[^%s]*$", ""))
+end
+
+-- Cursor positions are byte offsets: the number of bytes before the
+-- cursor, always at a UTF-8 character boundary.
+
+local function is_continuation(b)
+    return b >= 0x80 and b < 0xC0
+end
+
+-- The position one character before `pos`.
+local function prev_char(s, pos)
+    if pos <= 0 then
+        return 0
+    end
+    local j = pos - 1
+    while j > 0 and is_continuation(s:byte(j + 1)) do
+        j = j - 1
+    end
+    return j
+end
+
+-- The position one character after `pos`.
+local function next_char(s, pos)
+    if pos >= #s then
+        return #s
+    end
+    local j = pos + 1
+    while j < #s and is_continuation(s:byte(j + 1)) do
+        j = j + 1
+    end
+    return j
+end
+
+-- Letters, digits, underscore, and any non-ASCII byte.
+local function is_word_byte(b)
+    return b >= 0x80 or (b >= 0x30 and b <= 0x39) or (b >= 0x41 and b <= 0x5A) or (b >= 0x61 and b <= 0x7A) or b == 0x5F
+end
+
+-- The start of the word before `pos` (like readline's M-b).
+local function prev_word(s, pos)
+    local j = pos
+    while j > 0 and not is_word_byte(s:byte(j)) do
+        j = j - 1
+    end
+    while j > 0 and is_word_byte(s:byte(j)) do
+        j = j - 1
+    end
+    return j
+end
+
+-- The end of the word after `pos` (like readline's M-f).
+local function next_word(s, pos)
+    local j = pos
+    while j < #s and not is_word_byte(s:byte(j + 1)) do
+        j = j + 1
+    end
+    while j < #s and is_word_byte(s:byte(j + 1)) do
+        j = j + 1
+    end
+    return j
 end
 
 local function theme(name, fallback)
@@ -284,6 +345,8 @@ function pick.show(args)
     local fg_focus = theme("fg_focus", beautiful.fg_focus)
     local bg_alt = theme("bg_alt", nil)
     local border_color = theme("border_color", fg)
+    local cursor_color = theme("cursor_color", fg) or "#ffffff"
+    local cursor_width = math.max(1, theme("cursor_width", nil) or dpi(2, s))
     local max_results = math.max(0, args.max_results or 15)
     local padding, row_padding, row_spacing, line = dpi(5, s), dpi(1, s), dpi(2, s), dpi(2, s)
     local fh = beautiful.get_font_height(font)
@@ -350,6 +413,7 @@ function pick.show(args)
 
     local inst = {
         query = args.query or "",
+        cursor = #(args.query or ""),
         matches = entries,
         selected = 1,
         offset = 0,
@@ -360,6 +424,26 @@ function pick.show(args)
         widget = wibox.widget.textbox,
         font = font,
         forced_height = fh,
+    })
+    -- The cursor is a thin bar laid over the text between two
+    -- characters, so that it takes no room of its own in the line;
+    -- its offset from the left is set on every refresh. A margin
+    -- gives its child the whole remaining box (forced_width is only a
+    -- floor there), so the bar sits in a fixed layout, which sizes it
+    -- to its forced width; otherwise it would cover everything after
+    -- the cursor like a selection.
+    local caret = wibox.widget({
+        {
+            {
+                widget = wibox.container.background,
+                bg = cursor_color,
+                forced_width = cursor_width,
+                forced_height = fh,
+            },
+            layout = wibox.layout.fixed.horizontal,
+        },
+        left = 0,
+        widget = wibox.container.margin,
     })
     local counter = wibox.widget({
         widget = wibox.widget.textbox,
@@ -414,37 +498,72 @@ function pick.show(args)
             inst.offset = math.max(0, inst.selected - 1)
         end
 
-        local shown = args.password and string.rep("•", utf8_len(inst.query)) or inst.query
+        local before, after = inst.query:sub(1, inst.cursor), inst.query:sub(inst.cursor + 1)
+        if args.password then
+            before, after = string.rep("•", utf8_len(before)), string.rep("•", utf8_len(after))
+        end
         local pfx = args.prompt or "> "
         local real = (inst.matches[1] and inst.matches[1].custom) and n - 1 or n
         local count_text = (args.password or max_results == 0) and "" or string.format("%d/%d", real, #entries)
         counter.text = count_text
-        local prompt_max = math.max(fh, inner - measure_width(count_text) - dpi(8, s))
-        local full = pfx .. shown .. "▏"
-        if measure_width(full) > prompt_max then
-            -- Clay only ellipsises at the end; trim the left so the cursor stays visible.
-            local starts = {}
-            for i = 1, #shown do
-                local b = shown:byte(i)
-                if b < 0x80 or b >= 0xC0 then
-                    starts[#starts + 1] = i
+        local prompt_max = math.max(fh, inner - measure_width(count_text) - dpi(8, s) - cursor_width)
+        local left, right = before, after
+        if measure_width(pfx .. before .. after) > prompt_max then
+            -- Clay only ellipsises at the end, and that could hide the
+            -- cursor: trim the text before the cursor from the left as
+            -- little as needed, then show as much after it as fits.
+            local function starts_of(text)
+                local starts = {}
+                for i = 1, #text do
+                    if not is_continuation(text:byte(i)) then
+                        starts[#starts + 1] = i
+                    end
                 end
+                return starts
             end
-            local lo, hi = 1, #starts + 1
-            while lo < hi do
-                local mid = math.floor((lo + hi) / 2)
-                if
-                    measure_width(pfx .. "…" .. (mid <= #starts and shown:sub(starts[mid]) or "") .. "▏")
-                    <= prompt_max
-                then
-                    hi = mid
-                else
-                    lo = mid + 1
+            -- The smallest k in [lo, hi] for which fits(k) holds
+            -- (fits is monotonic); hi when none below it does.
+            local function search(lo, hi, fits)
+                while lo < hi do
+                    local mid = math.floor((lo + hi) / 2)
+                    if fits(mid) then
+                        hi = mid
+                    else
+                        lo = mid + 1
+                    end
                 end
+                return lo
             end
-            full = pfx .. "…" .. (lo <= #starts and shown:sub(starts[lo]) or "") .. "▏"
+            -- When trimming the left, keep a little context after the
+            -- cursor too: up to three characters, and "…" if more.
+            local tail_mark = after
+            local after_starts = starts_of(after)
+            if #after_starts > 3 then
+                tail_mark = after:sub(1, after_starts[4] - 1) .. "…"
+            end
+            if measure_width(pfx .. before .. tail_mark) > prompt_max then
+                local starts = starts_of(before)
+                local k = search(1, #starts + 1, function(mid)
+                    local rest = mid <= #starts and before:sub(starts[mid]) or ""
+                    return measure_width(pfx .. "…" .. rest .. tail_mark) <= prompt_max
+                end)
+                left = "…" .. (k <= #starts and before:sub(starts[k]) or "")
+            end
+            if measure_width(pfx .. left .. after) > prompt_max then
+                -- Keep the first m characters of `after`: the most that fit.
+                local starts = starts_of(after)
+                local function head(m)
+                    return m < #starts and after:sub(1, starts[m + 1] - 1) .. "…" or after
+                end
+                local m = #starts
+                    - search(0, #starts, function(d)
+                        return measure_width(pfx .. left .. head(#starts - d)) <= prompt_max
+                    end)
+                right = head(m)
+            end
         end
-        prompt.text = full
+        prompt.text = pfx .. left .. right
+        caret.left = math.floor(measure_width(pfx .. left) + 0.5)
 
         for i = 1, max_results do
             local idx = inst.offset + i
@@ -543,6 +662,27 @@ function pick.show(args)
         notify_change()
     end
 
+    -- Replace the text between byte positions `from` and `to` (the
+    -- cursor among them) with `text`, leaving the cursor after it.
+    local function splice(from, to, text)
+        if from > to then
+            from, to = to, from
+        end
+        if from == to and text == "" then
+            return
+        end
+        inst.query = inst.query:sub(1, from) .. text .. inst.query:sub(to + 1)
+        inst.cursor = from + #text
+        changed()
+    end
+
+    local function move_cursor(pos)
+        if pos ~= inst.cursor then
+            inst.cursor = pos
+            render()
+        end
+    end
+
     local function move(delta)
         local n = #inst.matches
         if n == 0 then
@@ -593,7 +733,12 @@ function pick.show(args)
     local column = {
         {
             {
-                prompt,
+                {
+                    -- Room for the cursor after the last character.
+                    { prompt, right = cursor_width, widget = wibox.container.margin },
+                    caret,
+                    layout = wibox.layout.stack,
+                },
                 nil,
                 counter,
                 layout = wibox.layout.align.horizontal,
@@ -670,6 +815,8 @@ function pick.show(args)
                 mod[m] = true
             end
 
+            local q, c = inst.query, inst.cursor
+
             if mod.Control then
                 if key == "g" or key == "bracketleft" or key == "c" then
                     pick.close()
@@ -680,11 +827,36 @@ function pick.show(args)
                 elseif key == "m" then
                     inst.accept()
                 elseif key == "w" or key == "BackSpace" then
-                    inst.query = drop_last_word(inst.query)
-                    changed()
+                    splice(#drop_last_word(q:sub(1, c)), c, "")
                 elseif key == "u" then
-                    inst.query = ""
-                    changed()
+                    splice(0, c, "")
+                elseif key == "a" then
+                    move_cursor(0)
+                elseif key == "e" then
+                    move_cursor(#q)
+                elseif key == "b" then
+                    move_cursor(prev_char(q, c))
+                elseif key == "f" then
+                    move_cursor(next_char(q, c))
+                elseif key == "d" then
+                    splice(c, next_char(q, c), "")
+                elseif key == "Left" or key == "KP_Left" then
+                    move_cursor(prev_word(q, c))
+                elseif key == "Right" or key == "KP_Right" then
+                    move_cursor(next_word(q, c))
+                end
+                return
+            end
+
+            if mod.Mod1 and not mod.Mod4 then
+                if key == "b" then
+                    move_cursor(prev_word(q, c))
+                elseif key == "f" then
+                    move_cursor(next_word(q, c))
+                elseif key == "d" then
+                    splice(c, next_word(q, c), "")
+                elseif key == "BackSpace" then
+                    splice(prev_word(q, c), c, "")
                 end
                 return
             end
@@ -711,17 +883,20 @@ function pick.show(args)
             elseif key == "End" then
                 inst.selected = #inst.matches
                 render()
+            elseif key == "Left" or key == "KP_Left" then
+                move_cursor(prev_char(q, c))
+            elseif key == "Right" or key == "KP_Right" then
+                move_cursor(next_char(q, c))
             elseif key == "BackSpace" then
-                inst.query = drop_last_char(inst.query)
-                changed()
+                splice(prev_char(q, c), c, "")
+            elseif key == "Delete" or key == "KP_Delete" then
+                splice(c, next_char(q, c), "")
             elseif #key >= 1 and key:byte(1) >= 0x20 and key:byte(1) ~= 0x7f and utf8_len(key) == 1 then
                 -- Single printable character (possibly multi-byte UTF-8);
                 -- named keys like "Shift_R" or "F5" are longer and ignored.
-                inst.query = inst.query .. key
-                changed()
+                splice(c, c, key)
             elseif key == "space" then
-                inst.query = inst.query .. " "
-                changed()
+                splice(c, c, " ")
             end
         end,
     })
@@ -761,8 +936,11 @@ end)
 
 -- For the unit tests.
 pick._filter = filter
-pick._drop_last_char = drop_last_char
+pick._prev_char = prev_char
+pick._next_char = next_char
 pick._drop_last_word = drop_last_word
+pick._prev_word = prev_word
+pick._next_word = next_word
 
 return pick
 

@@ -100,6 +100,7 @@ describe("somewm.pick", function()
                 container = { margin = "margin", background = "background" },
                 layout = {
                     align = { horizontal = "align.horizontal" },
+                    stack = "stack",
                     fixed = {
                         vertical = function()
                             return make_widget({})
@@ -186,8 +187,24 @@ describe("somewm.pick", function()
         return table.concat(out, ",")
     end
 
+    -- The input line, from the stack of the text and the cursor bar,
+    -- with the cursor shown as "|". The stubbed text is 8 pixels a
+    -- character wide, so the offset of the bar counts the characters
+    -- before it.
+    local function shown_prompt(stack)
+        local text, left = stack[1][1].text, stack[2].left
+        assert.equals(0, left % 8)
+        local chars = {}
+        for ch in text:gmatch("[\1-\127\192-\255][\128-\191]*") do
+            chars[#chars + 1] = ch
+        end
+        assert.is_true(left / 8 <= #chars, "cursor beyond " .. text)
+        table.insert(chars, left / 8 + 1, "|")
+        return table.concat(chars)
+    end
+
     local function prompt_text()
-        return last_box.widget[1][1][1][1].text
+        return shown_prompt(last_box.widget[1][1][1][1])
     end
 
     local function counter_text()
@@ -224,18 +241,113 @@ describe("somewm.pick", function()
     end)
 
     describe("query editing", function()
-        it("deletes whole UTF-8 characters", function()
-            assert.equals("", pick._drop_last_char(""))
-            assert.equals("a", pick._drop_last_char("ab"))
-            assert.equals("ků", pick._drop_last_char("kůň"))
-            assert.equals("", pick._drop_last_char("ň"))
-            assert.equals("a", pick._drop_last_char("a€"))
+        it("moves by whole UTF-8 characters", function()
+            assert.equals(0, pick._prev_char("", 0))
+            assert.equals(1, pick._prev_char("ab", 2))
+            assert.equals(#"ků", pick._prev_char("kůň", #"kůň"))
+            assert.equals(0, pick._prev_char("ň", #"ň"))
+            assert.equals(1, pick._prev_char("a€", #"a€"))
+            assert.equals(0, pick._next_char("", 0))
+            assert.equals(#"ků", pick._next_char("kůň", 1))
+            assert.equals(#"a€", pick._next_char("a€", 1))
+            assert.equals(#"a€", pick._next_char("a€", #"a€"))
         end)
 
         it("deletes words with trailing whitespace", function()
             assert.equals("foo ", pick._drop_last_word("foo bar"))
             assert.equals("foo ", pick._drop_last_word("foo bar  "))
             assert.equals("", pick._drop_last_word("foo"))
+        end)
+
+        it("finds word boundaries around punctuation and UTF-8", function()
+            local s = "sqrt(kůň + 2)"
+            assert.equals(#"sqrt(kůň + ", pick._prev_word(s, #s))
+            assert.equals(#"sqrt(", pick._prev_word(s, #"sqrt(kůň + "))
+            assert.equals(0, pick._prev_word(s, #"sqrt("))
+            assert.equals(0, pick._prev_word(s, 0))
+            assert.equals(#"sqrt", pick._next_word(s, 0))
+            assert.equals(#"sqrt(kůň", pick._next_word(s, #"sqrt"))
+            assert.equals(#s - 1, pick._next_word(s, #"sqrt(kůň"))
+            assert.equals(#s, pick._next_word(s, #s - 1))
+        end)
+    end)
+
+    describe("cursor", function()
+        local typed
+
+        before_each(function()
+            typed = nil
+            pick.show({
+                prompt = "> ",
+                items = {},
+                on_select_query = function(q)
+                    typed = q
+                end,
+            })
+        end)
+
+        local function type_text(text)
+            for ch in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+                press(ch == " " and "space" or ch)
+            end
+        end
+
+        it("moves by characters and inserts at the cursor", function()
+            type_text("kůň")
+            press("Left")
+            press("Left")
+            assert.equals("> k|ůň", prompt_text())
+            press("x")
+            press("Right")
+            assert.equals("> kxů|ň", prompt_text())
+            press("Right")
+            press("Right")
+            assert.equals("> kxůň|", prompt_text())
+            press("b", { "Control" })
+            press("Delete")
+            assert.equals("> kxů|", prompt_text())
+            press("a", { "Control" })
+            press("Left")
+            press("d", { "Control" })
+            assert.equals("> |xů", prompt_text())
+            press("f", { "Control" })
+            press("BackSpace")
+            press("e", { "Control" })
+            press("!")
+            press("Return")
+            assert.equals("ů!", typed)
+        end)
+
+        it("moves and deletes by words", function()
+            type_text("2 m to cm")
+            press("Left", { "Control" })
+            assert.equals("> 2 m to |cm", prompt_text())
+            press("b", { "Mod1" })
+            press("b", { "Mod1" })
+            assert.equals("> 2 |m to cm", prompt_text())
+            press("Right", { "Control" })
+            assert.equals("> 2 m| to cm", prompt_text())
+            press("d", { "Mod1" })
+            assert.equals("> 2 m| cm", prompt_text())
+            press("BackSpace", { "Mod1" })
+            assert.equals("> 2 | cm", prompt_text())
+            press("f", { "Mod1" })
+            press("w", { "Control" })
+            assert.equals("> 2  |", prompt_text())
+            type_text("in")
+            press("a", { "Control" })
+            press("Right")
+            press("Right")
+            press("u", { "Control" })
+            press("Return")
+            assert.equals(" in", typed)
+        end)
+
+        it("keeps Home and End for the list and ignores other Mod1 chords", function()
+            type_text("ab")
+            press("Home")
+            press("x", { "Mod1" })
+            assert.equals("> ab|", prompt_text())
         end)
     end)
 
@@ -502,7 +614,7 @@ describe("somewm.pick", function()
         press("s")
         press("€")
         press("space")
-        assert.equals("pw: •••▏", prompt_text())
+        assert.equals("pw: •••|", prompt_text())
         assert.equals("", counter_text())
         press("Return")
         assert.is_false(pick.is_open())
@@ -525,7 +637,7 @@ describe("somewm.pick", function()
         assert.equals("one\ntwo", column[1][1].text)
         -- Ellipsizing would make the text wrap only at newlines.
         assert.equals("none", column[1][1].ellipsize)
-        assert.is_truthy(column[2][1][1].text:find("^> "))
+        assert.is_truthy(shown_prompt(column[2][1][1]):find("^> |$"))
         local two_lines = last_box.height
         assert.equals(one_line + 2 * 16 + 2 + 2, two_lines)
         pick.show({ items = {}, max_results = 0, message = string.rep("x", 400) })
@@ -554,8 +666,24 @@ describe("somewm.pick", function()
         local prompt_w, counter_w = last_box.widget[1][1][1][1], last_box.widget[1][1][1][3]
         assert.is_nil(prompt_w.ellipsize)
         assert.equals("right", counter_w.halign)
-        assert.is_truthy(prompt_w.text:find("^> …"))
-        assert.is_truthy(prompt_w.text:find("END▏$"))
+        assert.is_truthy(shown_prompt(prompt_w):find("^> …"))
+        assert.is_truthy(shown_prompt(prompt_w):find("END|$"))
+        -- At the start, the end is cut off instead.
+        press("a", { "Control" })
+        assert.is_truthy(shown_prompt(prompt_w):find("^> |aaa"))
+        assert.is_truthy(shown_prompt(prompt_w):find("a…$"))
+        -- In the middle, both ends are, and the cursor stays shown.
+        for _ = 1, 15 do
+            press("Right")
+        end
+        assert.is_truthy(shown_prompt(prompt_w):find("^> …a+|aa+…$"))
+        -- The masked query is trimmed the same way.
+        pick.show({ items = {}, width = 120, password = true, query = string.rep("s", 40) })
+        press("a", { "Control" })
+        local masked = shown_prompt(last_box.widget[1][1][1][1])
+        assert.is_truthy(masked:find("^> |••"))
+        assert.is_truthy(masked:find("••…$"))
+        assert.is_falsy(masked:find("s", 1, true))
         if pcall(require, "lgi") then
             pick.show({ items = { "Žluťoučký/kůň", "other" }, query = "žlu" })
             assert.equals("Žluťoučký/kůň", shown_rows())
