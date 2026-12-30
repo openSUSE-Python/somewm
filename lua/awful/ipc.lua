@@ -1012,7 +1012,12 @@ local function register_builtin_commands()
       if not target_screen then
         error("Invalid screen: " .. screen_arg)
       end
+      -- The native setter does not update awful.tag's screen and index
+      -- properties, which awful.tag's index setter relies on. Move the
+      -- native tag first so the new screen counts it, then let awful
+      -- move its clients and reindex both screens.
       tag.screen = target_screen
+      awful_tag.object.set_screen(tag, target_screen)
       return string.format("Moved tag '%s' to screen %d", tag.name, screen_idx)
     else
       -- Just report current screen
